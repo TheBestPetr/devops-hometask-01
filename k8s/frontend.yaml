@@ -21,7 +21,7 @@ spec:
         - name: dockerhub-cred
       containers:
         - name: frontend
-          image: thebestpetr/todo-front:latest
+          image: ${IMAGE}
           ports:
             - containerPort: 80
           resources:
