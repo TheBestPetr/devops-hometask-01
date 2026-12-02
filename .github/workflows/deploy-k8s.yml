@@ -31,7 +31,7 @@ jobs:
 
       - name: Login Docker Hub
         env:
-          DOCKER_USER: ${{ vars.DOCKER_USER }}
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
           DOCKER_PASS: ${{ secrets.DOCKER_PASS }}
         run: |
           echo "$DOCKER_PASS" | docker login \
@@ -40,7 +40,7 @@ jobs:
       - name: Build and push backend
         if: matrix.service == 'back'
         env:
-          DOCKER_USER: ${{ vars.DOCKER_USER }}
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
         run: |
           IMAGE="$DOCKER_USER/${{ matrix.image }}"
           docker build --platform linux/amd64 \
@@ -53,7 +53,7 @@ jobs:
       - name: Build and push frontend
         if: matrix.service == 'front'
         env:
-          DOCKER_USER: ${{ vars.DOCKER_USER }}
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
           VITE_API_URL: ${{ vars.VITE_API_URL }}
         run: |
           IMAGE="$DOCKER_USER/${{ matrix.image }}"
@@ -85,7 +85,7 @@ jobs:
 
       - name: Deploy backend and frontend
         env:
-          DOCKER_USER: ${{ vars.DOCKER_USER }}
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
           APP_VERSION: sha-${{ github.sha }}
         run: |
           export BACK_IMAGE="$DOCKER_USER/todo-back:$APP_VERSION"
