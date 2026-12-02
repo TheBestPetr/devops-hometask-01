@@ -2,58 +2,158 @@ name: Deploy k8s
 
 on:
   push:
-    branches: [week*]     # glob покроет week6..week8, не хардкодь [week6]
+    branches: [week*]
 
 jobs:
   checks:
-    uses: ./.github/workflows/pr-check.yaml
+    uses: ./.github/workflows/typecheck.yaml
 
   build:
     needs: [checks]
     runs-on: ubuntu-latest
-    outputs:
-      image: ${{ steps.bp.outputs.image }}
-      version: ${{ steps.bp.outputs.version }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: back
+            image: todo-back
+            context: ./back
+          - service: front
+            image: todo-front
+            context: ./front
+
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Login Docker Hub
-        run: docker login -u ${{ vars.DOCKER_USER }} -p ${{ secrets.DOCKER_PASS }}
-      - name: Build and push backend
-        id: bp
+        env:
+          DOCKER_USER: ${{ vars.DOCKER_USER }}
+          DOCKER_PASS: ${{ secrets.DOCKER_PASS }}
         run: |
-          IMAGE=${{ vars.DOCKER_USER }}/todo-back:sha-${{ github.sha }}
-          docker build --platform linux/amd64 -t $IMAGE -t ${{ vars.DOCKER_USER }}/todo-back:latest back
-          docker push $IMAGE
-          docker push ${{ vars.DOCKER_USER }}/todo-back:latest
-          echo "image=$IMAGE" >> $GITHUB_OUTPUT
-          echo "version=sha-${{ github.sha }}" >> $GITHUB_OUTPUT
+          echo "$DOCKER_PASS" | docker login \
+            -u "$DOCKER_USER" --password-stdin
+
+      - name: Build and push backend
+        if: matrix.service == 'back'
+        env:
+          DOCKER_USER: ${{ vars.DOCKER_USER }}
+        run: |
+          IMAGE="$DOCKER_USER/${{ matrix.image }}"
+          docker build --platform linux/amd64 \
+            -t "$IMAGE:sha-${GITHUB_SHA}" \
+            -t "$IMAGE:latest" \
+            "${{ matrix.context }}"
+          docker push "$IMAGE:sha-${GITHUB_SHA}"
+          docker push "$IMAGE:latest"
+
+      - name: Build and push frontend
+        if: matrix.service == 'front'
+        env:
+          DOCKER_USER: ${{ vars.DOCKER_USER }}
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+        run: |
+          IMAGE="$DOCKER_USER/${{ matrix.image }}"
+          docker build --platform linux/amd64 \
+            --build-arg VITE_API_URL="$VITE_API_URL" \
+            -t "$IMAGE:sha-${GITHUB_SHA}" \
+            -t "$IMAGE:latest" \
+            "${{ matrix.context }}"
+          docker push "$IMAGE:sha-${GITHUB_SHA}"
+          docker push "$IMAGE:latest"
 
   deploy:
     needs: [build]
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - name: Setup kubectl
         uses: azure/setup-kubectl@v4
+
       - name: Configure kubectl
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
         run: |
           mkdir -p ~/.kube
-          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > ~/.kube/config
-      - name: Deploy to k3s
+          echo "$KUBE_CONFIG" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Deploy backend and frontend
         env:
-          IMAGE: ${{ needs.build.outputs.image }}
-          APP_VERSION: ${{ needs.build.outputs.version }}
+          DOCKER_USER: ${{ vars.DOCKER_USER }}
+          APP_VERSION: sha-${{ github.sha }}
         run: |
+          export BACK_IMAGE="$DOCKER_USER/todo-back:$APP_VERSION"
+          export FRONT_IMAGE="$DOCKER_USER/todo-front:$APP_VERSION"
+
           envsubst < k8s/backend.yaml | kubectl apply -f -
-          kubectl rollout status deployment/backend --timeout=120s
+          envsubst < k8s/frontend.yaml | kubectl apply -f -
+
+          kubectl rollout status deployment/backend --timeout=180s
+          kubectl rollout status deployment/frontend --timeout=180s
+
+  verify:
+    needs: [deploy]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Smoke test deployed application
+        env:
+          BASE_URL: ${{ vars.VITE_API_URL }}
+        run: |
+          curl -fsS --retry 10 --retry-delay 5 --retry-connrefused \
+            "$BASE_URL/health"
 
   notify:
-    needs: [checks, build, deploy]
+    needs: [checks, build, deploy, verify]
     if: always()
-    uses: ./.github/workflows/notify.yaml
-    with:
-      checks_result: ${{ needs.checks.result }}
-      deploy_result: ${{ needs.deploy.result }}
-    secrets:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Send Telegram notification
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CHECKS: ${{ needs.checks.result }}
+          BUILD: ${{ needs.build.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+          VERIFY: ${{ needs.verify.result }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          VERSION: sha-${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$CHECKS" != "success" ]; then
+            STATUS="❌ Typecheck failed"
+          elif [ "$BUILD" != "success" ]; then
+            STATUS="❌ Build failed"
+          elif [ "$DEPLOY" != "success" ]; then
+            STATUS="❌ Deploy failed"
+          elif [ "$VERIFY" != "success" ]; then
+            STATUS="❌ Smoke test failed"
+          else
+            STATUS="✅ Deployment successful"
+          fi
+
+          MESSAGE="$STATUS
+          Repository: $REPOSITORY
+          Branch: $BRANCH
+          Version: $VERSION
+          Actor: $ACTOR
+          Checks: $CHECKS
+          Build: $BUILD
+          Deploy: $DEPLOY
+          Verify: $VERIFY
+          $RUN_URL"
+
+          curl -fsS -X POST \
+            "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${CHAT_ID}" \
+            --data-urlencode "text=${MESSAGE}" \
+            -d "disable_web_page_preview=true"
